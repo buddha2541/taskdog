@@ -15,6 +15,10 @@ on:
         description: "Base branch to branch from"
         required: true
         type: string
+      upstream_repo:
+        description: "Upstream owner/repo to branch from"
+        required: true
+        type: string
       commit_msg:
         description: "Commit message"
         required: true
@@ -30,17 +34,19 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          ref: ${{ inputs.base_branch }}
       - name: Apply patch and push branch
         env:
           PATCH_URL: ${{ inputs.patch_url }}
           BRANCH_NAME: ${{ inputs.branch_name }}
+          BASE_BRANCH: ${{ inputs.base_branch }}
+          UPSTREAM_REPO: ${{ inputs.upstream_repo }}
           COMMIT_MSG: ${{ inputs.commit_msg }}
         run: |
           set -euo pipefail
           git config user.name "buddha2541"
           git config user.email "139111522+buddha2541@users.noreply.github.com"
-          git checkout -b "$BRANCH_NAME"
+          git fetch "https://github.com/$UPSTREAM_REPO.git" "$BASE_BRANCH"
+          git checkout -b "$BRANCH_NAME" FETCH_HEAD
           curl -fsSL "$PATCH_URL" -o /tmp/fix.patch
           git apply --check /tmp/fix.patch
           git apply /tmp/fix.patch
