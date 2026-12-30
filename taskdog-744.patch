@@ -1,0 +1,345 @@
+diff --git a/packages/taskdog-core/src/taskdog_core/application/dto/optimize_params.py b/packages/taskdog-core/src/taskdog_core/application/dto/optimize_params.py
+index 9bd174f..4a12c5e 100644
+--- a/packages/taskdog-core/src/taskdog_core/application/dto/optimize_params.py
++++ b/packages/taskdog-core/src/taskdog_core/application/dto/optimize_params.py
+@@ -24,6 +24,10 @@ class OptimizeParams:
+         include_all_days: If True, schedule tasks on weekends and holidays too (default: False)
+         seed: Seed for randomized strategies (genetic, monte_carlo). None falls back
+             to a fixed default so identical input yields an identical schedule.
++        buffer_hours_per_day: Hours per day reserved for unplanned work (default: 0.0).
++            Must be >= 0 and strictly less than max_hours_per_day.
++        deadline_margin_days: Days subtracted from each task's deadline as a safety
++            margin (default: 0). Must be >= 0.
+     """
+ 
+     start_date: datetime
+@@ -31,6 +35,8 @@ class OptimizeParams:
+     holiday_checker: "IHolidayChecker | None" = None
+     include_all_days: bool = False
+     seed: int | None = None
++    buffer_hours_per_day: float = 0.0
++    deadline_margin_days: int = 0
+ 
+     def __post_init__(self) -> None:
+         """Validate optimization parameters."""
+@@ -39,3 +45,15 @@ class OptimizeParams:
+                 f"Max hours per day must be greater than 0 "
+                 f"(got {self.max_hours_per_day})"
+             )
++        if (
++            self.buffer_hours_per_day < 0
++            or self.buffer_hours_per_day >= self.max_hours_per_day
++        ):
++            raise TaskValidationError(
++                f"Buffer hours per day must be >= 0 and less than max_hours_per_day "
++                f"({self.max_hours_per_day}), got {self.buffer_hours_per_day}"
++            )
++        if self.deadline_margin_days < 0:
++            raise TaskValidationError(
++                f"Deadline margin days must be >= 0 (got {self.deadline_margin_days})"
++            )
+diff --git a/packages/taskdog-core/src/taskdog_core/application/dto/optimize_schedule_input.py b/packages/taskdog-core/src/taskdog_core/application/dto/optimize_schedule_input.py
+index 45272cc..05a2bb1 100644
+--- a/packages/taskdog-core/src/taskdog_core/application/dto/optimize_schedule_input.py
++++ b/packages/taskdog-core/src/taskdog_core/application/dto/optimize_schedule_input.py
+@@ -15,6 +15,9 @@ class OptimizeScheduleInput:
+         algorithm_name: Name of optimization algorithm to use
+         task_ids: Specific task IDs to optimize (None means all schedulable tasks)
+         include_all_days: If True, schedule tasks on weekends and holidays too (default: False)
++        buffer_hours_per_day: Hours per day reserved for unplanned work (default: 0.0)
++        deadline_margin_days: Days subtracted from each task's deadline as a safety
++            margin (default: 0)
+     """
+ 
+     start_date: datetime
+@@ -23,3 +26,5 @@ class OptimizeScheduleInput:
+     algorithm_name: str
+     task_ids: list[int] | None = None
+     include_all_days: bool = False
++    buffer_hours_per_day: float = 0.0
++    deadline_margin_days: int = 0
+diff --git a/packages/taskdog-core/src/taskdog_core/application/services/optimization/greedy_based_optimization_strategy.py b/packages/taskdog-core/src/taskdog_core/application/services/optimization/greedy_based_optimization_strategy.py
+index 532baf9..ead8a37 100644
+--- a/packages/taskdog-core/src/taskdog_core/application/services/optimization/greedy_based_optimization_strategy.py
++++ b/packages/taskdog-core/src/taskdog_core/application/services/optimization/greedy_based_optimization_strategy.py
+@@ -108,7 +108,12 @@ class GreedyBasedOptimizationStrategy(OptimizationStrategy):
+         if task_copy is None:
+             return None
+ 
+-        effective_deadline = task_copy.deadline
++        effective_deadline = (
++            task_copy.deadline - timedelta(days=params.deadline_margin_days)
++            if task_copy.deadline and params.deadline_margin_days > 0
++            else task_copy.deadline
++        )
++        effective_max_hours = params.max_hours_per_day - params.buffer_hours_per_day
+ 
+         current_date = params.start_date
+         remaining_hours = task_copy.estimated_duration
+@@ -135,7 +140,7 @@ class GreedyBasedOptimizationStrategy(OptimizationStrategy):
+             available_hours = calculate_available_hours(
+                 daily_allocations,
+                 date_obj,
+-                params.max_hours_per_day,
++                effective_max_hours,
+             )
+ 
+             if available_hours > SCHEDULING_EPSILON:
+diff --git a/packages/taskdog-core/src/taskdog_core/application/sorters/optimization_task_sorter.py b/packages/taskdog-core/src/taskdog_core/application/sorters/optimization_task_sorter.py
+index 5dcb43d..2c0ee17 100644
+--- a/packages/taskdog-core/src/taskdog_core/application/sorters/optimization_task_sorter.py
++++ b/packages/taskdog-core/src/taskdog_core/application/sorters/optimization_task_sorter.py
+@@ -3,6 +3,7 @@
+ from datetime import datetime
+ 
+ from taskdog_core.domain.entities.task import Task
++from taskdog_core.domain.exceptions.task_exceptions import TaskValidationError
+ 
+ 
+ class OptimizationTaskSorter:
+@@ -53,3 +54,47 @@ class OptimizationTaskSorter:
+             return (days_until, -priority_value, task.id)
+ 
+         return sorted(tasks, key=priority_key)
++
++    def sort_by_slack(self, tasks: list[Task], max_hours_per_day: float) -> list[Task]:
++        """Sort tasks using Least Slack Time (LST) order.
++
++        Slack is defined as ``days_until_deadline - (estimated_duration / max_hours_per_day)``.
++        Tasks with smaller slack are scheduled first so large tasks with tight
++        deadlines are not deferred behind smaller tasks with the same deadline.
++
++        Priority order:
++        1. Least slack time (smaller slack = higher priority; no deadline = infinity)
++        2. Task priority field
++        3. Task ID (for stable sort)
++
++        Args:
++            tasks: Tasks to sort
++            max_hours_per_day: Available work hours per day (must be > 0)
++
++        Returns:
++            Sorted task list
++
++        Raises:
++            TaskValidationError: If max_hours_per_day is <= 0
++        """
++        if max_hours_per_day <= 0:
++            raise TaskValidationError(
++                f"Max hours per day must be greater than 0 (got {max_hours_per_day})"
++            )
++
++        def slack_key(task: Task) -> tuple[float, int, int | None]:
++            if task.deadline is None:
++                slack = float("inf")
++            else:
++                days_until = (task.deadline - self.start_date).days
++                duration = (
++                    task.estimated_duration
++                    if task.estimated_duration is not None
++                    else 0.0
++                )
++                slack = days_until - (duration / max_hours_per_day)
++
++            priority_value = task.priority if task.priority is not None else 0
++            return (slack, -priority_value, task.id)
++
++        return sorted(tasks, key=slack_key)
+diff --git a/packages/taskdog-core/src/taskdog_core/application/use_cases/optimize_schedule.py b/packages/taskdog-core/src/taskdog_core/application/use_cases/optimize_schedule.py
+index 77a5227..af72b6b 100644
+--- a/packages/taskdog-core/src/taskdog_core/application/use_cases/optimize_schedule.py
++++ b/packages/taskdog-core/src/taskdog_core/application/use_cases/optimize_schedule.py
+@@ -72,6 +72,8 @@ class OptimizeScheduleUseCase(UseCase[OptimizeScheduleInput, OptimizationOutput]
+             max_hours_per_day=input_dto.max_hours_per_day,
+             holiday_checker=self.holiday_checker,
+             include_all_days=input_dto.include_all_days,
++            buffer_hours_per_day=input_dto.buffer_hours_per_day,
++            deadline_margin_days=input_dto.deadline_margin_days,
+         )
+ 
+         # Get all tasks and backup their states before optimization
+diff --git a/packages/taskdog-core/tests/application/services/optimization/optimization_strategy_test_base.py b/packages/taskdog-core/tests/application/services/optimization/optimization_strategy_test_base.py
+index 97ecf2e..1e3acbd 100644
+--- a/packages/taskdog-core/tests/application/services/optimization/optimization_strategy_test_base.py
++++ b/packages/taskdog-core/tests/application/services/optimization/optimization_strategy_test_base.py
+@@ -65,6 +65,8 @@ class BaseOptimizationStrategyTest:
+         start_date: datetime,
+         max_hours_per_day: float = 6.0,
+         force_override: bool = False,
++        buffer_hours_per_day: float = 0.0,
++        deadline_margin_days: int = 0,
+     ):
+         """Helper to run optimization with the algorithm being tested.
+ 
+@@ -72,6 +74,8 @@ class BaseOptimizationStrategyTest:
+             start_date: Start date for optimization
+             max_hours_per_day: Maximum hours per day (default: 6.0)
+             force_override: Whether to force override existing schedules (default: False)
++            buffer_hours_per_day: Hours per day reserved for unplanned work (default: 0.0)
++            deadline_margin_days: Days subtracted from each task's deadline (default: 0)
+ 
+         Returns:
+             OptimizationOutput from the use case
+@@ -81,6 +85,8 @@ class BaseOptimizationStrategyTest:
+             max_hours_per_day=max_hours_per_day,
+             algorithm_name=self.algorithm_name,
+             force_override=force_override,
++            buffer_hours_per_day=buffer_hours_per_day,
++            deadline_margin_days=deadline_margin_days,
+         )
+         return self.optimize_use_case.execute(optimize_input)
+ 
+diff --git a/packages/taskdog-core/tests/application/services/optimization/test_greedy_optimization_strategy.py b/packages/taskdog-core/tests/application/services/optimization/test_greedy_optimization_strategy.py
+index 27bf54b..d61e2a5 100644
+--- a/packages/taskdog-core/tests/application/services/optimization/test_greedy_optimization_strategy.py
++++ b/packages/taskdog-core/tests/application/services/optimization/test_greedy_optimization_strategy.py
+@@ -2,6 +2,9 @@
+ 
+ from datetime import date, datetime
+ 
++import pytest
++
++from taskdog_core.domain.exceptions.task_exceptions import TaskValidationError
+ from tests.application.services.optimization.optimization_strategy_test_base import (
+     BaseOptimizationStrategyTest,
+ )
+@@ -251,3 +254,66 @@ class TestGreedyOptimizationStrategy(BaseOptimizationStrategyTest):
+ 
+         assert len(result.failed_tasks) == 0
+         assert len(result.successful_tasks) == 1
++
++    def test_greedy_reserves_buffer_hours_per_day(self):
++        """Buffer hours reduce daily capacity reserved for unplanned work."""
++        task = self.create_task(
++            "Buffered Task",
++            estimated_duration=8.0,
++            deadline=datetime(2025, 10, 31, 18, 0, 0),
++        )
++
++        result = self.optimize_schedule(
++            start_date=datetime(2025, 10, 20, 9, 0, 0),
++            max_hours_per_day=6.0,
++            buffer_hours_per_day=2.0,
++        )
++
++        assert len(result.successful_tasks) == 1
++        updated_task = self.repository.get_by_id(task.id)
++        assert updated_task is not None
++        assert updated_task.daily_allocations == {
++            date(2025, 10, 20): 4.0,
++            date(2025, 10, 21): 4.0,
++        }
++
++    def test_greedy_applies_deadline_margin_days(self):
++        """Deadline margin shifts the effective deadline earlier."""
++        # 12h at 6h/day needs Mon-Tue (Oct 20-21); deadline Oct 22 minus 2 days = Oct 20
++        self.create_task(
++            "Margin Task",
++            estimated_duration=12.0,
++            deadline=datetime(2025, 10, 22, 18, 0, 0),
++        )
++
++        result = self.optimize_schedule(
++            start_date=datetime(2025, 10, 20, 9, 0, 0),
++            max_hours_per_day=6.0,
++            deadline_margin_days=2,
++        )
++
++        assert len(result.successful_tasks) == 0
++        assert len(result.failed_tasks) == 1
++
++    def test_greedy_rejects_invalid_buffer_and_margin(self):
++        """Invalid buffer_hours_per_day or deadline_margin_days raise TaskValidationError."""
++        with pytest.raises(TaskValidationError):
++            self.optimize_schedule(
++                start_date=datetime(2025, 10, 20, 9, 0, 0),
++                max_hours_per_day=6.0,
++                buffer_hours_per_day=6.0,
++            )
++
++        with pytest.raises(TaskValidationError):
++            self.optimize_schedule(
++                start_date=datetime(2025, 10, 20, 9, 0, 0),
++                max_hours_per_day=6.0,
++                buffer_hours_per_day=-1.0,
++            )
++
++        with pytest.raises(TaskValidationError):
++            self.optimize_schedule(
++                start_date=datetime(2025, 10, 20, 9, 0, 0),
++                max_hours_per_day=6.0,
++                deadline_margin_days=-1,
++            )
+diff --git a/packages/taskdog-core/tests/application/sorters/test_optimization_task_sorter.py b/packages/taskdog-core/tests/application/sorters/test_optimization_task_sorter.py
+index aa6f081..af5fe5a 100644
+--- a/packages/taskdog-core/tests/application/sorters/test_optimization_task_sorter.py
++++ b/packages/taskdog-core/tests/application/sorters/test_optimization_task_sorter.py
+@@ -8,6 +8,7 @@ from taskdog_core.application.sorters.optimization_task_sorter import (
+     OptimizationTaskSorter,
+ )
+ from taskdog_core.domain.entities.task import Task, TaskStatus
++from taskdog_core.domain.exceptions.task_exceptions import TaskValidationError
+ 
+ 
+ class TestOptimizationTaskSorter:
+@@ -130,3 +131,60 @@ class TestOptimizationTaskSorter:
+ 
+         assert len(result) == 1
+         assert result[0].id == 1
++
++    def test_sort_by_slack_prioritizes_larger_task_with_same_deadline(self):
++        """LST sorting puts a larger task before a smaller task with the same deadline."""
++        deadline = datetime(2025, 1, 9, 18, 0, 0)  # 3 days away
++        tasks = [
++            Task(
++                id=1,
++                name="Small task",
++                priority=100,
++                status=TaskStatus.PENDING,
++                deadline=deadline,
++                estimated_duration=1.0,  # 0.25 days -> slack 2.75
++            ),
++            Task(
++                id=2,
++                name="Large task",
++                priority=100,
++                status=TaskStatus.PENDING,
++                deadline=deadline,
++                estimated_duration=8.0,  # 2.0 days -> slack 1.0
++            ),
++        ]
++
++        result = self.sorter.sort_by_slack(tasks, max_hours_per_day=4.0)
++
++        assert [task.id for task in result] == [2, 1]
++
++    def test_sort_by_slack_handles_none_deadline_and_duration(self):
++        """Tasks without deadlines sort last; None duration counts as 0 hours."""
++        tasks = [
++            Task(
++                id=1,
++                name="No deadline",
++                priority=200,
++                status=TaskStatus.PENDING,
++                deadline=None,
++                estimated_duration=10.0,
++            ),
++            Task(
++                id=2,
++                name="No duration",
++                priority=100,
++                status=TaskStatus.PENDING,
++                deadline=datetime(2025, 1, 9, 18, 0, 0),
++                estimated_duration=None,
++            ),
++        ]
++
++        result = self.sorter.sort_by_slack(tasks, max_hours_per_day=4.0)
++
++        assert [task.id for task in result] == [2, 1]
++
++    @pytest.mark.parametrize("max_hours", [0.0, -2.0])
++    def test_sort_by_slack_rejects_non_positive_max_hours(self, max_hours: float):
++        """sort_by_slack raises TaskValidationError for non-positive max_hours_per_day."""
++        with pytest.raises(TaskValidationError):
++            self.sorter.sort_by_slack([], max_hours_per_day=max_hours)
