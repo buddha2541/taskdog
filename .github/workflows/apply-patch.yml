@@ -1,0 +1,51 @@
+name: Apply patch
+
+on:
+  workflow_dispatch:
+    inputs:
+      patch_url:
+        description: "Raw URL of the .patch file"
+        required: true
+        type: string
+      branch_name:
+        description: "New branch to create"
+        required: true
+        type: string
+      base_branch:
+        description: "Base branch to branch from"
+        required: true
+        type: string
+      commit_msg:
+        description: "Commit message"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  apply-patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ inputs.base_branch }}
+      - name: Apply patch and push branch
+        env:
+          PATCH_URL: ${{ inputs.patch_url }}
+          BRANCH_NAME: ${{ inputs.branch_name }}
+          COMMIT_MSG: ${{ inputs.commit_msg }}
+        run: |
+          set -euo pipefail
+          git config user.name "buddha2541"
+          git config user.email "139111522+buddha2541@users.noreply.github.com"
+          git checkout -b "$BRANCH_NAME"
+          curl -fsSL "$PATCH_URL" -o /tmp/fix.patch
+          git apply --check /tmp/fix.patch
+          git apply /tmp/fix.patch
+          git add -A
+          git status --short
+          git diff --cached --stat
+          git commit -m "$COMMIT_MSG"
+          git push origin "$BRANCH_NAME"
